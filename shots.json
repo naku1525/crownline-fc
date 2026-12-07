@@ -1,0 +1,6 @@
+[
+  { "name": "1-match-action.jpg", "query": "?shot=cover&seed=1" },
+  { "name": "2-goal-replay.jpg", "query": "?shot=goal&seed=2" },
+  { "name": "3-prematch-select.jpg", "query": "?shot=title&seed=3" },
+  { "name": "4-fulltime-stats.jpg", "query": "?shot=fulltime&seed=4" }
+]
