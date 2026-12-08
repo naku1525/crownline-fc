@@ -1,10 +1,12 @@
 // Core 7v7 match simulation: dribbling, passing triangles, rising shots, tackles, set pieces, and stats.
 
 import { CLUBS, DIFFICULTIES, FORMATIONS, MATCH_RULES, PHYSICS, PITCH } from './config.js';
+import { createPenaltyState, setupNextPenaltyKick, stepPenaltyShootout } from './penalties.js';
 import { createCameraState, createNetState, stepBallPhysics, stepNetPhysics, updateCamera } from './physics.js';
-import { captureReplayFrame, createReplayRecorder, startGoalReplay, stepReplayPlayback, stopGoalReplay } from './replay.js';
+import { captureReplayFrame, createReplayRecorder, startGoalReplay, stepReplayPlayback } from './replay.js';
 import { clamp, createSeededRng, lerp } from './rng.js';
 import { drivePlayer, findBestPassTarget, stepGoalkeeperAI, stepOutfieldAI } from './tactics.js';
+import { createWeatherState, stepWeather } from './weather.js';
 
 export const PHASE = {
   TITLE: 'title',
@@ -26,6 +28,7 @@ export function createMatchState(options = {}) {
   const awayFormation = options.awayFormation ?? '2-3-1';
   const difficultyIdx = options.difficultyIdx ?? 1;
   const modeIdx = options.modeIdx ?? 0;
+  const weatherIdx = options.weatherIdx ?? 0;
 
   const match = {
     rng,
@@ -45,7 +48,10 @@ export function createMatchState(options = {}) {
       awayFormation,
       difficultyIdx,
       modeIdx,
+      weatherIdx,
     },
+    weather: createWeatherState(weatherIdx, rng),
+    penalty: null,
     homeClub: CLUBS[homeClubIdx],
     awayClub: CLUBS[awayClubIdx],
     score: [0, 0],
@@ -110,6 +116,12 @@ export function createMatchState(options = {}) {
 
   buildSquads(match);
   positionForKickoff(match, 0);
+  if (modeIdx === 2 && !options.startInTitle) {
+    match.penalty = createPenaltyState(match);
+    setupNextPenaltyKick(match, match.penalty);
+    match.phase = PHASE.PLAYING;
+    match.clockSec = MATCH_RULES.realSecondsPerHalf * 2;
+  }
   return match;
 }
 
@@ -692,6 +704,17 @@ export function stepMatchSimulation(match, input, dt, audio) {
   }
 
   stepNetPhysics(match.nets, dt);
+  stepWeather(match.weather, dt, match.rng);
+
+  // Interactive Penalty Shootout loop
+  if (match.penalty && match.penalty.active && match.phase === PHASE.PLAYING) {
+    stepPenaltyShootout(match, match.penalty, input, dt, audio, () => {
+      match.phase = PHASE.FULLTIME;
+      audio?.playWhistle('fulltime');
+    });
+    updateCamera(match.camera, match.ball, dt, false);
+    return;
+  }
 
   // Title background ambient motion
   if (match.phase === PHASE.TITLE || match.phase === PHASE.FULLTIME) {
@@ -792,16 +815,12 @@ export function stepMatchSimulation(match, input, dt, audio) {
 
   if (match.half === 2 && !match.goldenGoal && match.clockSec >= halfRealSec * 2) {
     if (match.config.modeIdx === 1 && match.score[0] === match.score[1]) {
-      // Cup tie -> Golden Goal Extra Time!
-      match.goldenGoal = true;
-      positionForKickoff(match, 0);
-      match.phase = PHASE.KICKOFF;
-      match.phaseTimer = MATCH_RULES.kickoffFreezeSec;
-      match.bannerText = 'GOLDEN GOAL!';
-      match.bannerSub = 'Next goal wins the Cup tie!';
-      match.bannerColor = '#facc15';
-      setCommentary(match, 'Level at 90 minutes! Golden Goal Extra Time!', 4.0);
-      audio?.playWhistle('short');
+      // Tied Crown Cup match goes straight to interactive Penalty Shootout!
+      match.penalty = createPenaltyState(match);
+      setupNextPenaltyKick(match, match.penalty);
+      match.clockSec = halfRealSec * 2;
+      setCommentary(match, 'Level at 90 minutes! Penalty Shootout to decide the Crown Cup tie!', 4.2);
+      audio?.playWhistle('halftime');
       return;
     }
     match.clockSec = halfRealSec * 2;

@@ -1,19 +1,20 @@
-// Main bootstrap, fixed-timestep loop, depth-sorted 2.5D render pipeline, and UI action wiring.
+// Main bootstrap, fixed-timestep loop, zoomed replay clipping, penalty wiring, and 2.5D render pipeline.
 
-import { createStadiumAudio } from './audio.js';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, CLUBS, FIXED_DT, PHYSICS, PITCH } from './config.js';
-import { createInputController } from './input.js';
-import {
-  createMatchState,
-  executePass,
-  executeShot,
-  executeTackle,
-  getAttackDirection,
-  PHASE,
-  switchActivePlayer,
-  stepMatchSimulation,
-} from './match.js';
+import { renderWeatherEffects } from './weather.js';
 import { unprojectScreenToPitch } from './physics.js';
+import { findBestPassTarget } from './tactics.js';
+import { launchPenaltyShot, renderPenaltyHud } from './penalties.js';
+import { stopGoalReplay } from './replay.js';
+import { createStadiumAudio } from './audio.js';
+import {
+  createCrowdData,
+  renderCrowdStands,
+  renderFloodlightBeams,
+  renderPerimeterBoards,
+  renderPitchTurfAndMarkings,
+  renderStadiumBackdrop,
+} from './render-stadium.js';
 import { renderBallAndTrail, renderGoalCage, renderParticles, renderPlayerSprite, renderTacticalOverlays } from './render-entities.js';
 import {
   renderBottomBarAndRadar,
@@ -23,18 +24,19 @@ import {
   renderScoreboardHud,
   renderTitleOverlay,
 } from './render-hud.js';
+import { createInputController } from './input.js';
 import {
-  createCrowdData,
-  renderCrowdStands,
-  renderFloodlightBeams,
-  renderPerimeterBoards,
-  renderPitchTurfAndMarkings,
-  renderStadiumBackdrop,
-} from './render-stadium.js';
-import { stopGoalReplay } from './replay.js';
+  createMatchState,
+  executePass,
+  executeShot,
+  executeTackle,
+  getAttackDirection,
+  PHASE,
+  stepMatchSimulation,
+  switchActivePlayer,
+} from './match.js';
 import { clamp, createSeededRng } from './rng.js';
 import { stageDeterministicScene } from './scenes.js';
-import { findBestPassTarget } from './tactics.js';
 
 export function bootGame() {
   const canvas = document.getElementById('pitch-canvas');
@@ -45,7 +47,6 @@ export function bootGame() {
   const params = new URLSearchParams(window.location.search);
   const shotParam = params.get('shot');
   const seedParam = Number(params.get('seed')) || 1;
-
   const audio = createStadiumAudio();
   const uiHitboxes = [];
 
@@ -58,8 +59,8 @@ export function bootGame() {
     awayFormation: '2-3-1',
     difficultyIdx: 1,
     modeIdx: 0,
+    weatherIdx: 0,
   });
-
   let crowd = createCrowdData(createSeededRng(seedParam + 99), match.homeClub, match.awayClub);
 
   function rebuildMatch(overrides = {}) {
@@ -72,6 +73,7 @@ export function bootGame() {
       awayFormation: overrides.awayFormation ?? match.config.awayFormation,
       difficultyIdx: overrides.difficultyIdx ?? match.config.difficultyIdx,
       modeIdx: overrides.modeIdx ?? match.config.modeIdx,
+      weatherIdx: overrides.weatherIdx ?? match.config.weatherIdx,
       cupRound: overrides.cupRound ?? 1,
       cupOpponents: overrides.cupOpponents ?? match.cupOpponents,
     };
@@ -104,39 +106,35 @@ export function bootGame() {
   }
 
   function handleUiAction(action, value) {
-    if (action === 'kickoff') {
-      startNewMatch();
-    } else if (action === 'rematch') {
+    if (action === 'kickoff') startNewMatch();
+    else if (action === 'rematch') {
       rebuildMatch({ startInTitle: false, cupRound: match.cupRound });
       audio.playWhistle('short');
-    } else if (action === 'cup_next') {
-      advanceCupRound();
-    } else if (action === 'menu') {
-      rebuildMatch({ startInTitle: true });
-    } else if (action === 'resume') {
-      match.paused = false;
-    } else if (action === 'formation') {
-      match.config.homeFormation = value;
-      rebuildMatch({ startInTitle: true });
-    } else if (action === 'difficulty') {
-      match.config.difficultyIdx = value;
-    } else if (action === 'mode') {
-      match.config.modeIdx = value;
-    } else if (action === 'home_prev' || action === 'home_next') {
-      const delta = action === 'home_next' ? 1 : -1;
-      let next = (match.config.homeClubIdx + delta + CLUBS.length) % CLUBS.length;
-      if (next === match.config.awayClubIdx) next = (next + delta + CLUBS.length) % CLUBS.length;
+    } else if (action === 'penalties') {
+      rebuildMatch({ startInTitle: false, modeIdx: 2 });
+      audio.playWhistle('short');
+    } else if (action === 'cup_next') advanceCupRound();
+    else if (action === 'menu') rebuildMatch({ startInTitle: true });
+    else if (action === 'resume') match.paused = false;
+    else if (action === 'formation') rebuildMatch({ startInTitle: true, homeFormation: value });
+    else if (action === 'weather') rebuildMatch({ startInTitle: true, weatherIdx: value });
+    else if (action === 'difficulty') match.config.difficultyIdx = value;
+    else if (action === 'mode') match.config.modeIdx = value;
+    else if (action === 'home_prev' || action === 'home_next') {
+      const d = action === 'home_next' ? 1 : -1;
+      let next = (match.config.homeClubIdx + d + CLUBS.length) % CLUBS.length;
+      if (next === match.config.awayClubIdx) next = (next + d + CLUBS.length) % CLUBS.length;
       rebuildMatch({ startInTitle: true, homeClubIdx: next });
     } else if (action === 'away_prev' || action === 'away_next') {
-      const delta = action === 'away_next' ? 1 : -1;
-      let next = (match.config.awayClubIdx + delta + CLUBS.length) % CLUBS.length;
-      if (next === match.config.homeClubIdx) next = (next + delta + CLUBS.length) % CLUBS.length;
+      const d = action === 'away_next' ? 1 : -1;
+      let next = (match.config.awayClubIdx + d + CLUBS.length) % CLUBS.length;
+      if (next === match.config.homeClubIdx) next = (next + d + CLUBS.length) % CLUBS.length;
       rebuildMatch({ startInTitle: true, awayClubIdx: next });
     }
   }
 
   function performUserPass(throughBall) {
-    if (match.phase !== PHASE.PLAYING || match.paused) return;
+    if (match.phase !== PHASE.PLAYING || match.paused || match.penalty?.active) return;
     const ctrl = match.players.find((p) => p.id === match.controlledPlayerId);
     if (!ctrl) return;
     if (match.ball.ownerId !== ctrl.id) {
@@ -149,9 +147,8 @@ export function bootGame() {
     const aimDx = match.shotAimWorld.x - ctrl.x;
     const aimDy = match.shotAimWorld.y - ctrl.y;
     const best = findBestPassTarget(ctrl, mates, opps, aimDx, aimDy, dir, throughBall);
-    if (best) {
-      executePass(match, ctrl, best.targetX, best.targetY, best.player, throughBall, audio);
-    } else {
+    if (best) executePass(match, ctrl, best.targetX, best.targetY, best.player, throughBall, audio);
+    else {
       const len = Math.hypot(aimDx, aimDy) || 1;
       executePass(match, ctrl, ctrl.x + (aimDx / len) * 20, ctrl.y + (aimDy / len) * 20, null, throughBall, audio);
     }
@@ -159,22 +156,23 @@ export function bootGame() {
 
   function performUserShot(chargeSec) {
     if (match.phase !== PHASE.PLAYING || match.paused) return;
+    const ratio = clamp(chargeSec / PHYSICS.maxChargeSec, 0.18, 1.0);
+    if (match.penalty?.active && match.penalty.turnTeam === 0) {
+      launchPenaltyShot(match, match.penalty, match.penalty.aimY, ratio, audio);
+      return;
+    }
     const ctrl = match.players.find((p) => p.id === match.controlledPlayerId);
     if (!ctrl || match.ball.ownerId !== ctrl.id) return;
-    const ratio = clamp(chargeSec / PHYSICS.maxChargeSec, 0.16, 1.0);
     const move = input.readMovementVector();
     const aimDx = match.shotAimWorld.x - ctrl.x;
     const aimDy = match.shotAimWorld.y - ctrl.y;
     const aimLen = Math.hypot(aimDx, aimDy) || 1;
-    // Perpendicular movement bends the rising shot via Magnus curl!
     const cross = ((aimDx / aimLen) * move.y - (aimDy / aimLen) * move.x);
     executeShot(match, ctrl, match.shotAimWorld.x, match.shotAimWorld.y, ratio, cross, audio);
   }
 
   const input = createInputController(canvas, {
-    onUserGesture() {
-      audio.unlock();
-    },
+    onUserGesture: () => audio.unlock(),
     onCanvasClick(sx, sy) {
       if (match.phase === PHASE.TITLE || match.phase === PHASE.FULLTIME || match.paused) {
         for (const box of uiHitboxes) {
@@ -197,6 +195,7 @@ export function bootGame() {
         return true;
       }
       if (match.phase !== PHASE.PLAYING || match.paused) return true;
+      if (match.penalty?.active) return match.penalty.turnTeam !== 0;
       const ctrl = match.players.find((p) => p.id === match.controlledPlayerId);
       if (ctrl && match.ball.ownerId !== ctrl.id) {
         executeTackle(match, ctrl, audio);
@@ -204,38 +203,24 @@ export function bootGame() {
       }
       return false;
     },
-    onShootRelease(chargeSec) {
-      performUserShot(chargeSec);
-    },
-    onSecondaryPress() {
-      performUserPass(false);
-    },
-    onPass(throughBall) {
-      performUserPass(throughBall);
-    },
+    onShootRelease: (chargeSec) => performUserShot(chargeSec),
+    onSecondaryPress: () => performUserPass(false),
+    onPass: (through) => performUserPass(through),
     onTackleOrPress(pressed) {
-      if (!pressed || match.phase !== PHASE.PLAYING || match.paused) return;
+      if (!pressed || match.phase !== PHASE.PLAYING || match.paused || match.penalty?.active) return;
       const ctrl = match.players.find((p) => p.id === match.controlledPlayerId);
-      if (ctrl && match.ball.ownerId !== ctrl.id) {
-        executeTackle(match, ctrl, audio);
-      }
+      if (ctrl && match.ball.ownerId !== ctrl.id) executeTackle(match, ctrl, audio);
     },
     onSwitchPlayer() {
-      if (match.phase === PHASE.PLAYING && !match.paused) {
-        switchActivePlayer(match);
-      }
+      if (match.phase === PHASE.PLAYING && !match.paused && !match.penalty?.active) switchActivePlayer(match);
     },
-    onMentality(idx) {
-      match.mentality = clamp(idx, 0, 2);
-    },
+    onMentality: (idx) => { match.mentality = clamp(idx, 0, 2); },
     onPauseToggle() {
       if (match.phase === PHASE.PLAYING || match.phase === PHASE.KICKOFF || match.phase === PHASE.SET_PIECE) {
         match.paused = !match.paused;
       }
     },
-    onMuteToggle() {
-      audio.setMuted(!audio.isMuted());
-    },
+    onMuteToggle: () => audio.setMuted(!audio.isMuted()),
     onRestart() {
       if (match.phase !== PHASE.TITLE) {
         rebuildMatch({ startInTitle: false, cupRound: match.cupRound });
@@ -243,9 +228,8 @@ export function bootGame() {
       }
     },
     onConfirm() {
-      if (match.phase === PHASE.TITLE) {
-        startNewMatch();
-      } else if (match.phase === PHASE.FULLTIME) {
+      if (match.phase === PHASE.TITLE) startNewMatch();
+      else if (match.phase === PHASE.FULLTIME) {
         const homeWon = match.score[0] > match.score[1];
         if (match.config.modeIdx === 1 && homeWon && match.cupRound < 3) advanceCupRound();
         else rebuildMatch({ startInTitle: false, cupRound: match.cupRound });
@@ -255,23 +239,27 @@ export function bootGame() {
 
   function renderFrame() {
     ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-
-    // 1. Stadium architecture, sky, crowd stands, LED boards, and 2.5D mowed pitch
     renderStadiumBackdrop(ctx, match);
     renderCrowdStands(ctx, match, crowd);
     renderPerimeterBoards(ctx, match);
-    renderPitchTurfAndMarkings(ctx, match);
 
-    // 2. Tactical passing triangles, pass lanes, and shot aim arc on turf
+    // Clip pitch & entities cleanly below the LED boards when zoomed during broadcast goal replay
+    const clipped = match.camera.zoom > 1.03;
+    if (clipped) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 172, CANVAS_WIDTH, CANVAS_HEIGHT - 172);
+      ctx.clip();
+    }
+
+    renderPitchTurfAndMarkings(ctx, match);
     if (match.phase === PHASE.PLAYING || match.phase === PHASE.KICKOFF || match.phase === PHASE.SET_PIECE) {
       renderTacticalOverlays(ctx, match, input);
     }
 
-    // 3. Back goal netting & stanchions behind players and ball
     renderGoalCage(ctx, 'left', match, 'back');
     renderGoalCage(ctx, 'right', match, 'back');
 
-    // 4. Depth-sorted players + ball (by world Y so closer sprites overlap naturally)
     const activePlayers = match.replayFrame
       ? match.players.map((base, idx) => ({ ...base, ...match.replayFrame.players[idx] }))
       : match.players;
@@ -280,51 +268,48 @@ export function bootGame() {
     drawList.push({ kind: 'ball', y: activeBall.y + 0.05, data: activeBall });
     drawList.sort((a, b) => a.y - b.y);
 
-    const shotArc = match.replayFrame
-      ? match.replayFrame.shotArc
-      : match.goalShotArcPreview || null;
-
+    const shotArc = match.replayFrame ? match.replayFrame.shotArc : match.goalShotArcPreview || null;
     for (const item of drawList) {
       if (item.kind === 'player') {
         const p = item.data;
         const club = p.team === 0 ? match.homeClub : match.awayClub;
-        const isCtrl = p.id === match.controlledPlayerId && match.phase !== PHASE.TITLE && !match.replayFrame;
+        const isCtrl = p.id === match.controlledPlayerId && match.phase !== PHASE.TITLE && !match.replayFrame && !match.showReplayChrome;
         renderPlayerSprite(ctx, p, club, match.camera, match, isCtrl);
       } else {
         renderBallAndTrail(ctx, item.data, match.camera, shotArc);
       }
     }
 
-    // 5. Front goalposts & crossbar over ball inside net + particles + floodlight haze
     renderGoalCage(ctx, 'left', match, 'front');
     renderGoalCage(ctx, 'right', match, 'front');
     renderParticles(ctx, match.particles, match.camera);
-    renderFloodlightBeams(ctx);
 
-    // 6. Broadcast HUD & Overlays
+    if (clipped) ctx.restore();
+
+    renderWeatherEffects(ctx, match.weather);
+    renderFloodlightBeams(ctx, match);
     renderScoreboardHud(ctx, match, audio.isMuted());
+    if (match.penalty?.active) renderPenaltyHud(ctx, match, match.penalty);
     if (match.phase !== PHASE.TITLE && match.phase !== PHASE.FULLTIME) {
-      renderBottomBarAndRadar(ctx, match, input);
+      renderBottomBarAndRadar(ctx, match);
     }
     renderGoalBannerAndReplay(ctx, match);
 
-    if (match.phase === PHASE.TITLE) {
-      renderTitleOverlay(ctx, match, uiHitboxes);
-    } else if (match.phase === PHASE.FULLTIME) {
-      renderFullTimeSummary(ctx, match, uiHitboxes);
-    } else if (match.paused) {
-      renderPauseOverlay(ctx, uiHitboxes);
-    }
+    if (match.phase === PHASE.TITLE) renderTitleOverlay(ctx, match, uiHitboxes);
+    else if (match.phase === PHASE.FULLTIME) renderFullTimeSummary(ctx, match, uiHitboxes);
+    else if (match.paused) renderPauseOverlay(ctx, uiHitboxes);
   }
 
-  // Deterministic screenshot mode (?shot=cover|goal|title|fulltime)
   if (shotParam) {
-    stageDeterministicScene(match, shotParam);
+    const staged = stageDeterministicScene(match, shotParam, seedParam);
+    if (staged) {
+      match = staged;
+      crowd = createCrowdData(createSeededRng(seedParam + 99), match.homeClub, match.awayClub);
+    }
     renderFrame();
     return;
   }
 
-  // Standard 60 Hz fixed-timestep interactive loop
   let lastTime = performance.now();
   let accumulator = 0;
 
@@ -338,13 +323,9 @@ export function bootGame() {
       const ctrl = match.players.find((p) => p.id === match.controlledPlayerId);
       if (ctrl) {
         const dir = getAttackDirection(match, 0);
-        match.shotAimWorld = {
-          x: clamp(ctrl.x + Math.cos(ctrl.facing) * 24, 0, PITCH.length),
-          y: clamp(ctrl.y + Math.sin(ctrl.facing) * 24, 2, PITCH.width - 2),
-        };
-        if (Math.hypot(ctrl.vx, ctrl.vy) < 0.2) {
-          match.shotAimWorld = { x: dir === 1 ? PITCH.length : 0, y: PITCH.halfY };
-        }
+        match.shotAimWorld = Math.hypot(ctrl.vx, ctrl.vy) < 0.2
+          ? { x: dir === 1 ? PITCH.length : 0, y: PITCH.halfY }
+          : { x: clamp(ctrl.x + Math.cos(ctrl.facing) * 24, 0, PITCH.length), y: clamp(ctrl.y + Math.sin(ctrl.facing) * 24, 2, PITCH.width - 2) };
       }
     }
 
@@ -353,11 +334,9 @@ export function bootGame() {
       stepMatchSimulation(match, input, FIXED_DT, audio);
       accumulator -= FIXED_DT;
     }
-
     renderFrame();
     requestAnimationFrame(tick);
   }
-
   requestAnimationFrame(tick);
 }
 

@@ -95,7 +95,8 @@ export const DIFFICULTIES = [
 
 export const MODES = [
   { id: 'quick', label: 'QUICK MATCH', rounds: 1 },
-  { id: 'cup', label: 'CROWN CUP (3 ROUNDS)', rounds: 3 },
+  { id: 'cup', label: 'CROWN CUP (3 RDS)', rounds: 3 },
+  { id: 'penalties', label: 'PENALTY SHOOTOUT', rounds: 1 },
 ];
 
 export const FORMATIONS = {
